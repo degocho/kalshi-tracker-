@@ -8,7 +8,13 @@ CATEGORY = os.environ.get("CATEGORY", "").strip().lower()   # e.g. "sports"; bla
 STATE = os.environ.get("STATE_FILE", "state.json")
 MIN_SCORE = float(os.environ.get("MIN_SCORE", 6 if CATEGORY == "sports" else 5))
 MIN_USD = float(os.environ.get("MIN_USD", 2000 if CATEGORY == "sports" else 250))
+MAX_PRICE = float(os.environ.get("MAX_PRICE", 0.90))  # skip near-sure bets at/above this price
+LIVE_HOURS = 3.5     # sports: treat trades this close to expected game end as in-game
+COOLDOWN = 3600      # one alert per market per hour
 LOOKBACK = 30 * 60   # seconds of trades to scan each run
+BIG_MARKETS = ("KXNFLGAME", "KXNBAGAME", "KXMLBGAME", "KXNHLGAME", "KXEPLGAME", "KXUCLGAME",
+               "KXBTC", "KXETH", "KXFED", "KXINX", "KXNASDAQ")
+NICHE_CATS = ("companies", "entertainment", "mentions", "science and technology", "culture")
 LABEL = f"{CATEGORY.title()} " if CATEGORY else ""
 
 def get(path, params=None):
@@ -59,23 +65,32 @@ def fetch_markets(tickers):
             m = get("/markets/" + urllib.parse.quote(tk))["market"]
             info[tk] = {"title": m.get("title", ""), "sub": m.get("yes_sub_title", ""),
                         "event": m.get("event_ticker", ""), "close": ts(m.get("close_time")),
+                        "end": ts(m.get("expected_expiration_time")),
                         "vol": num(m.get("volume_24h_fp"), m.get("volume_24h")) or 0}
         except Exception:
             info[tk] = {}
     return info
 
-def score(t, m, recent):
-    s, why, usd, p = 0, [], t["usd"], t["price"]
-    if usd >= 5000:
-        s += min(4, 2 + math.log2(usd / 5000)); why.append(f"Whale bet ${usd:,.0f}")
+def score(t, m, recent, cat):
+    s, why, usd, p = 0.0, [], t["usd"], t["price"]
+    vol = m.get("vol") or 0
+    # Whale: size judged against this market's normal daily volume
+    whale = min(25000, max(2000, 0.10 * vol * 0.5)) if vol else 5000
+    if usd >= whale:
+        s += min(4, 2 + math.log2(usd / whale)); why.append(f"Whale bet ${usd:,.0f}")
+    sizes = sorted(x["usd"] for x in recent if x["usd"] > 0)
+    if len(sizes) >= 5 and usd >= 1000:
+        typical = sizes[len(sizes) // 2]
+        if typical > 0 and usd / typical >= 20:
+            s += 2; why.append(f"Outsized: {usd/typical:.0f}x this market's typical trade")
     if p <= 0.20 and usd >= 1000:
         s += 3 if p <= 0.10 else 2; why.append(f"Longshot: big money at {p*100:.0f}¢")
     if m.get("close") and usd >= 1000:
         h = (m["close"] - t["ts"]) / 3600
         if 0 <= h <= 24:
             s += 3 if h <= 2 else 2; why.append(f"Pre-close: {h:.1f}h before close")
-    if m.get("vol") and usd >= 500 and t["count"] / m["vol"] >= 0.25:
-        s += 2; why.append(f"Thin market: {min(t['count']/m['vol'],1)*100:.0f}% of 24h volume")
+    if vol and usd >= 500 and t["count"] / vol >= 0.25:
+        s += 2; why.append(f"Thin market: {min(t['count']/vol,1)*100:.0f}% of 24h volume")
     same = [x for x in recent if x["side"] == t["side"] and 0 <= t["ts"] - x["ts"] <= 300]
     if len(same) >= 3 and sum(x["usd"] for x in same) >= 3000:
         s += 2; why.append(f"Burst: {len(same)} same-side buys, ${sum(x['usd'] for x in same):,.0f} in 5 min")
@@ -84,7 +99,20 @@ def score(t, m, recent):
         move = (t["yes"] - win[0]["yes"]) * (1 if t["side"] == "yes" else -1)
         if move >= 0.15:
             s += 2; why.append(f"Price shock: +{move*100:.0f} pts toward {t['side'].upper()} in 15 min")
+    # Market type: niche markets are where real insider cases show up
+    if not why: return 0, why
+    if t["tk"].startswith(BIG_MARKETS):
+        s -= 1.5; why.append("Big liquid market (−1.5)")
+    elif cat in NICHE_CATS:
+        s += 1; why.append(f"Niche market: {cat} (+1)")
+    elif t["tk"].startswith("KXNCAA"):
+        s += 0.5; why.append("College sports (+0.5)")
     return round(s, 1), why
+
+def in_game(t, m, cat):
+    """Sports trade placed after the game likely started."""
+    end = m.get("end")
+    return cat == "sports" and end is not None and t["ts"] >= end - LIVE_HOURS * 3600
 
 def post(payload):
     req = urllib.request.Request(HOOK, data=json.dumps(payload).encode(),
@@ -181,25 +209,32 @@ def main():
     trades = fetch_trades()
     by_tk = defaultdict(list)
     for t in trades: by_tk[t["tk"]].append(t)
-    big = {t["tk"] for t in trades if t["usd"] >= max(400, MIN_USD)}
+    big = {t["tk"] for t in trades if t["usd"] >= max(400, MIN_USD) and t["price"] < MAX_PRICE}
+    cats = {tk: category_of(tk, st) for tk in big}
     if CATEGORY:
-        big = {tk for tk in big if category_of(tk, st) == CATEGORY}
+        big = {tk for tk in big if cats[tk] == CATEGORY}
     markets = fetch_markets(sorted(big))
+    last_alert = st.setdefault("mk_last", {})
 
-    flags = []
+    best = {}                                    # one flag per market: the strongest
     for t in trades:
         if t["tk"] not in big or not t["side"] or t["usd"] < MIN_USD or t["id"] in posted: continue
-        s, why = score(t, markets.get(t["tk"], {}), [x for x in by_tk[t["tk"]] if x["ts"] <= t["ts"]])
-        if s >= MIN_SCORE: flags.append((s, t, why))
-    flags.sort(key=lambda f: (-f[0], -f[1]["usd"]))
+        if t["price"] >= MAX_PRICE: continue                       # near-sure bet
+        m = markets.get(t["tk"], {})
+        if in_game(t, m, cats.get(t["tk"])): continue              # live in-game swing
+        if time.time() - last_alert.get(t["tk"], 0) < COOLDOWN: continue
+        s, why = score(t, m, [x for x in by_tk[t["tk"]] if x["ts"] <= t["ts"]], cats.get(t["tk"]))
+        if s >= MIN_SCORE and (t["tk"] not in best or (s, t["usd"]) > (best[t["tk"]][0], best[t["tk"]][1]["usd"])):
+            best[t["tk"]] = (s, t, why)
+    flags = sorted(best.values(), key=lambda f: (-f[0], -f[1]["usd"]))
     print(f"scanned {len(trades)} trades, {len(flags)} new flags")
 
     for i in range(0, min(len(flags), 10), 5):
         chunk = flags[i:i + 5]
         if post({"embeds": [card(t, markets.get(t["tk"], {}), s, w) for s, t, w in chunk]}):
-            for s, t, w in chunk: posted[t["id"]] = t["ts"]
+            for s, t, w in chunk: posted[t["id"]] = t["ts"]; last_alert[t["tk"]] = time.time()
         time.sleep(1)
-    for s, t, w in flags[10:]: posted[t["id"]] = t["ts"]
+    for s, t, w in flags[10:]: posted[t["id"]] = t["ts"]; last_alert[t["tk"]] = time.time()
 
     tracked = {f["id"] for f in st["flags"]}
     for s, t, w in flags:                        # remember every flag for the scorecard
@@ -214,6 +249,7 @@ def main():
 
     cutoff = time.time() - 6 * 3600
     st["posted"] = {k: v for k, v in posted.items() if v >= cutoff}
+    st["mk_last"] = {k: v for k, v in last_alert.items() if v >= time.time() - COOLDOWN}
     json.dump(st, open(STATE, "w"))
 
 main()
